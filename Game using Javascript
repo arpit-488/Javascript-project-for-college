@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Dodge! — JavaScript Canvas Game</title>
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#10b981;--muted:#94a3b8}
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial}
+    body{display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,#071021 0%, #081226 100%);color:#e6eef6}
+    .wrap{width:960px;max-width:96vw;padding:18px;background:rgba(255,255,255,0.02);border-radius:12px;box-shadow:0 8px 30px rgba(2,6,23,0.6)}
+    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+    h1{font-size:20px;margin:0}
+    .controls{margin-left:auto;display:flex;gap:8px;align-items:center}
+    button{background:transparent;border:1px solid rgba(255,255,255,0.06);color:inherit;padding:8px 10px;border-radius:8px;cursor:pointer}
+    button:hover{opacity:0.9}
+    canvas{width:100%;height:640px;background:linear-gradient(180deg, rgba(16,24,40,0.3), rgba(2,6,23,0.6));border-radius:8px;display:block}
+    .hud{display:flex;gap:12px;align-items:center;margin-top:10px}
+    .hud .stat{background:rgba(255,255,255,0.02);padding:8px 12px;border-radius:8px;font-size:14px}
+    .muted{color:var(--muted);font-size:13px}
+    footer{margin-top:10px;color:var(--muted);font-size:13px}
+    @media (max-width:520px){canvas{height:420px}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Dodge! — Avoid the falling blocks</h1>
+      <div class="controls">
+        <button id="startBtn">Start</button>
+        <button id="pauseBtn">Pause</button>
+        <button id="soundBtn">Sound: On</button>
+      </div>
+    </header>
+
+    <canvas id="gameCanvas" width="900" height="640"></canvas>
+
+    <div class="hud">
+      <div class="stat">Score: <span id="score">0</span></div>
+      <div class="stat">High: <span id="highScore">0</span></div>
+      <div class="stat muted">Use ←→ or A/D to move • Tap to move on mobile</div>
+    </div>
+    <footer class="muted">Tip: Survive as long as possible — enemies get faster over time.</footer>
+  </div>
+
+<script>
+// Dodge! — single-file JavaScript canvas game
+(() => {
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const startBtn = document.getElementById('startBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const soundBtn = document.getElementById('soundBtn');
+  const scoreEl = document.getElementById('score');
+  const highScoreEl = document.getElementById('highScore');
+
+  // Game state
+  let W = canvas.width, H = canvas.height;
+  let running = false;
+  let paused = false;
+  let soundOn = true;
+  let lastTime = 0;
+  let spawnTimer = 0;
+  let spawnInterval = 1000; // ms
+  let difficultyTimer = 0;
+  let score = 0;
+  let highScore = Number(localStorage.getItem('dodge_high') || 0);
+  highScoreEl.textContent = highScore;
+
+  // Player
+  const player = {
+    x: W/2,
+    y: H - 80,
+    r: 18,
+    speed: 400, // px/s
+    vx: 0
+  };
+
+  // Controls
+  const input = {left:false,right:false,mouseX:null,touchX:null};
+  window.addEventListener('keydown', e => { if(e.key==='ArrowLeft' || e.key==='a') input.left = true; if(e.key==='ArrowRight' || e.key==='d') input.right = true; if(e.key===' '){ if(!running) start(); else paused = !paused; } });
+  window.addEventListener('keyup', e => { if(e.key==='ArrowLeft' || e.key==='a') input.left = false; if(e.key==='ArrowRight' || e.key==='d') input.right = false; });
+  canvas.addEventListener('mousemove', e => { const rect = canvas.getBoundingClientRect(); input.mouseX = (e.clientX - rect.left) * (canvas.width/rect.width); });
+  canvas.addEventListener('mouseleave', () => input.mouseX = null);
+  // touch
+  canvas.addEventListener('touchstart', e => { e.preventDefault(); const rect = canvas.getBoundingClientRect(); input.touchX = (e.touches[0].clientX - rect.left) * (canvas.width/rect.width); });
+  canvas.addEventListener('touchmove', e => { e.preventDefault(); const rect = canvas.getBoundingClientRect(); input.touchX = (e.touches[0].clientX - rect.left) * (canvas.width/rect.width); });
+  canvas.addEventListener('touchend', e => { e.preventDefault(); input.touchX = null; });
+
+  // Enemies
+  const enemies = [];
+  function spawnEnemy(){
+    const w = 24 + Math.random()*48;
+    const x = Math.random()*(W - w) + w/2;
+    const speed = 120 + Math.random()*120 + Math.min(1.5*difficultyTimer/1000, 600);
+    enemies.push({x, y:-20, w, h:w, speed, angle:Math.random()*Math.PI*2});
+  }
+
+  // Audio helper
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  function beep(freq=440,duration=0.06, type='sine'){
+    if(!soundOn) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.connect(g); g.connect(audioCtx.destination);
+    g.gain.value = 0.0001;
+    const now = audioCtx.currentTime;
+    g.gain.exponentialRampToValueAtTime(0.12, now+0.01);
+    o.start(now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now+duration);
+    o.stop(now+duration+0.02);
+  }
+
+  // Collision
+  function rectCircleColliding(circle, rect){
+    const distX = Math.abs(circle.x - rect.x);
+    const distY = Math.abs(circle.y - rect.y);
+    if(distX > (rect.w/2 + circle.r)) return false;
+    if(distY > (rect.h/2 + circle.r)) return false;
+    if(distX <= (rect.w/2)) return true;
+    if(distY <= (rect.h/2)) return true;
+    const dx = distX - rect.w/2;
+    const dy = distY - rect.h/2;
+    return (dx*dx + dy*dy <= (circle.r*circle.r));
+  }
+
+  // Resize handling
+  function resizeCanvas(){
+    // Keep internal resolution high for crispness
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(rect.width * ratio);
+    canvas.height = Math.floor((rect.height || 640) * ratio);
+    W = canvas.width; H = canvas.height;
+    player.y = H - Math.min(120, Math.floor(H*0.12));
+  }
+  // Initialize size using CSS width/height then adjust
+  function initCanvasSize(){
+    // set canvas CSS height proportional to width
+    const cssW = canvas.clientWidth || 900;
+    canvas.style.height = Math.floor(cssW * 0.71) + 'px';
+    resizeCanvas();
+  }
+  window.addEventListener('resize', () => { initCanvasSize(); });
+  initCanvasSize();
+
+  // Game loop
+  function start(){
+    enemies.length = 0;
+    score = 0; spawnTimer = 0; difficultyTimer = 0; spawnInterval = 1000; lastTime = performance.now(); running = true; paused = false;
+    startBtn.textContent = 'Restart';
+    pauseBtn.textContent = 'Pause';
+    beep(880,0.04,'sine');
+    requestAnimationFrame(loop);
+  }
+
+  function endGame(){
+    running = false;
+    beep(150,0.4,'sawtooth');
+    if(score > highScore){ highScore = score; localStorage.setItem('dodge_high', highScore); highScoreEl.textContent = highScore; }
+    ctx.save();
+    ctx.fillStyle = 'rgba(2,6,23,0.7)';
+    ctx.fillRect(W*0.08, H*0.3, W*0.84, H*0.36);
+    ctx.fillStyle = '#fff'; ctx.textAlign='center';
+    ctx.font = Math.floor(36 * (canvas.width/900)) + 'px sans-serif';
+    ctx.fillText('Game Over', W/2, H*0.44);
+    ctx.font = Math.floor(18 * (canvas.width/900)) + 'px sans-serif';
+    ctx.fillText('Score: '+score + ' • Press Start to try again', W/2, H*0.52);
+    ctx.restore();
+  }
+
+  function loop(now){
+    const dt = Math.min(40, now - lastTime); // ms cap
+    lastTime = now;
+    if(!running || paused){ if(running && paused){ draw(); ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.fillRect(0,0,W,H); ctx.fillStyle='#fff'; ctx.font='24px sans-serif'; ctx.textAlign='center'; ctx.f
